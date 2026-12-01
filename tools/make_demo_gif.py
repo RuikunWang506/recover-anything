@@ -3,7 +3,7 @@
     python tools/make_demo_gif.py docs/demo.gif [WORKDIR]
 
 It builds a 1 GB simulated FAT32 card (24 photos shot, every other one deleted,
-bigger photos shot into the holes so 8 of them are split into pieces, then the
+bigger photos shot into the holes so several are split into pieces, then the
 card formatted), runs `recover-anything triage` and `recover-anything recover`
 on it, and draws their output exactly as printed, followed by the recovered
 photos. Nothing in the GIF is typed by hand except the two commands.
