@@ -1,11 +1,11 @@
 # Handoff: Recover Anything
 
-Status on 30 November 2026. It began as the handoff from the cloud build session. The project rules and the code map are in `CLAUDE.md`, so they aren't repeated here.
+Status on 3 December 2026. It began as the handoff from the cloud build session. The project rules and the code map are in `CLAUDE.md`, so they aren't repeated here.
 
 ## Where things stand
 
 - **Repo:** github.com/RuikunWang506/recover-anything, branch `main`, public since 9 November 2026. Changes reach `main` through pull requests, which need all five CI jobs to pass.
-- **Size:** about 16,700 lines of Python in `src/` and 287 tests.
+- **Size:** about 16,900 lines of Python in `src/` and 298 tests.
 - **CI:** green on all five jobs: the tests on Ubuntu with Python 3.9 and on Ubuntu, macOS and Windows with 3.13, plus a job that builds the package and runs the installed wheel. On the latest Ubuntu, a step also checks the NTFS reader on a real NTFS volume (`tests/test_ntfs_real.py`).
 - **Self-test:** every file recovered byte for byte on all 7 simulated cards: FAT32 and exFAT; deleted, formatted, formatted then reused, and heavily fragmented.
 - **Stress test:** 9 randomized cards with fixed seeds. It recovered 432 of 432 files byte for byte, including 104 of 104 fragmented photos and 32 of 32 videos (12 of them fragmented). No file was marked recovered unless it was exact.
@@ -144,7 +144,7 @@ The first review's fixes (the fail-closed guard, crash-proof parsers and honest 
   - **Winning proofs back by dates doesn't work:** see "Tried and dropped".
 - **2.3: an MKV/WebM split inside its first cluster is rebuilt.** Its first cluster is often megabytes, so all that measured whole was its header, under 4 KB, which the carver dropped; the rebuilder never saw the video. The header is kept now (`head_only`) and dropped again in `pipeline.scan` if nothing more was found (a 71-byte one had been saved as "unverified"). MKV-only cards 1-60: saved byte for byte 1,494 → 1,556; WebM 1,465 → 1,522.
 - **2.5: a stream rebuilt but not proven is tried again in later rounds**, once other files have taken their clusters out of the way (TS cards 1-8: +1 proven; a few more MP3s saved byte for byte). A retried carved recording must still mark its start: its origin is "reassembled" by then, and `_settle` now checks that too.
-- **2.7 not started.**
+- **2.7: see "Added on 3 December 2026".**
 
 ## Added on 23 November 2026, later (Phase 2: 2.6, pull request 23, released as 0.2.4: the rebuild with the fewest jumps)
 
@@ -156,6 +156,14 @@ The first review's fixes (the fail-closed guard, crash-proof parsers and honest 
 ## Added on 25 November 2026 (CI, pull request 25, released as 0.2.4: Windows ran out of disk space)
 
 - **The Windows job ran out of disk space on four pull requests in a row** ("No space left on device" in the quick self-test, after every test had passed). A `Source` holds a plain file number, so one a test never closed stayed open until the run ended, and 64 of the tests' 71 scans never closed theirs. Windows can't delete an open file, so pytest's cleanup skipped those cards without a word, and test cards take their full size there (320 MB for `SMALL`). `tests/conftest.py` now closes every card image a test opened before its folder is deleted, and the module fixture in `test_rebuild_evidence.py` closes its own. Checked on macOS by listing the files still open after each test: 7 cards from two test files before, none now (only a module's shared card, while its tests run). `Source.close` is now safe to call twice: a second `os.close` could close another file given the same number (`tests/test_source_close.py`). The Windows job prints its free disk space after the tests ("disk space left after the tests (details)"). On the merge's run it showed no test files left behind and 29.3 GB free on C: (where the temporary folder is), and the job passed again.
+
+## Added on 3 December 2026 (Phase 2: 2.7, a cluster of another kind's units is not a video's)
+
+- **2.7: a video's rebuild no longer takes, or skips as a candidate, a cluster of dashcam packets or song frames.** Inside a frame's data nothing is checked, so a cluster holding a run of MPEG-TS packets or MP3 frames passed there, and an MKV/WebM join that skipped one couldn't count as the first place the video could go on (`_first_choice`). `ClusterKinds` now also tells apart a run of at least 8 transport-stream packets (188 bytes apart, or 192 with a time stamp) or at least 3 MP3 frames, each where the one before ends, going on to the cluster's end (`TS_RUN`, `MP3_RUN`, where it starts in `at`). MP4/MOV/HEIC (`_Video`) and MKV/WebM (`_Rebuild` with the walker's `alien`) treat such a cluster like one in use.
+  - **Not when the video's own sound may be MPEG audio**, stored frame after frame like an MP3's: an MKV track `A_MPEG/...`, `A_MS/ACM` or `A_QUICKTIME`, or Tracks not in the first cluster (`_Mkv._alien`); an MP4 track that isn't on a list of known other formats, or an `mp4a` whose esds isn't AAC (`reassemble_video._no_mpeg_audio`). Then only transport-stream runs are skipped.
+  - **The last-cluster guard.** A file's last cluster usually holds older data after its end, often another file's frames (the review's `track053.flac` case). So the last cluster is judged only by the part the file uses: where the length is known (MKV's segment size, MP4's index), a run counts there only if it starts at or past the file's end (`_Rebuild._tail_used`, `_Video.plausible`); where it isn't, only a run from the cluster's first byte counts anywhere, since such a cluster can't hold a file's end. `tests/test_kinds_apart.py` builds both (a WebM and an MP4 whose last cluster was written over a deleted song): both fail with the guard off.
+  - **Measured** (0 wrong everywhere): mixed cards 1-60, WebM proven 95 → 96, split videos saved byte for byte +6 (HEIC +3, MP4 +2, MKV +1), fragmented files proven 212 → 213 of 513; exFAT mixed cards 1-8, one more MP4 saved exact. One WebM (card 12, `clip052.webm`) is now rebuilt from the wrong pieces instead of the right ones, and one (card 20) the other way round: skipping the song's 91 clusters changed which one-jump join the search met first, inside frame data where many pass (both "check that it plays"). Same speed: 12 mixed cards took 72-76 s either way, run alone twice.
+  - **False flags:** none in the clusters of any simulated video, picture, FLAC or Ogg file, at 4 KB and 32 KB; random data makes a run about once in 10^10 clusters. A false flag in a video's own data would make a wrong cluster look like the first choice, so the MPEG-audio exception errs towards not flagging.
 
 ## Tried and dropped
 

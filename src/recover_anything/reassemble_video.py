@@ -71,6 +71,71 @@ def _samples(moov: bytes, base: int):
     return out
 
 
+# Tracks whose data is never MPEG audio (MP3, MP2), which is stored frame
+# after frame like an MP3 file's: video, PCM, ALAC, Opus, AC-3, AMR, time code.
+NOT_MPEG_AUDIO = others.NAL_CODECS + others.MJPEG_CODECS + (
+    b"mp4v", b"av01", b"vp08", b"vp09", b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"ap4x", b"dvh1", b"dvhe",
+    b"sowt", b"twos", b"lpcm", b"ipcm", b"in24", b"in32", b"fl32", b"fl64", b"raw ", b"ulaw", b"alaw", b"alac",
+    b"Opus", b"fLaC", b"ac-3", b"ec-3", b"samr", b"sawb", b"tmcd", b"mebx", b"text", b"tx3g", b"c608")
+AAC = (0x40, 0x66, 0x67, 0x68)  # an 'mp4a' track's object types that are AAC, not MPEG-1/2 audio (0x69, 0x6B)
+
+
+def _no_mpeg_audio(moov: bytes, base: int) -> bool:
+    """Does the index show that no track can hold MPEG audio? Only then are
+    clusters of MP3 frames known not to be this video's (unknown: they may be)."""
+    read = lambda o, n: moov[max(0, o - base):max(0, o - base + n)]  # noqa: E731
+    traks = 0
+    for typ, b, e in others._boxes(read, base + 8, base + len(moov)):
+        if typ != b"trak":
+            continue
+        traks += 1
+        stbl = others._find(read, b, e, [b"mdia", b"minf", b"stbl"])
+        stsd = stbl and next(((b2, e2) for t2, b2, e2 in others._boxes(read, *stbl) if t2 == b"stsd"), None)
+        if not stsd:
+            return False
+        body = read(stsd[0], min(stsd[1] - stsd[0], 4096))
+        codec = body[12:16]
+        if codec == b"mp4a":
+            if _object_type(body) not in AAC:
+                return False
+        elif codec not in NOT_MPEG_AUDIO:
+            return False
+    return traks > 0
+
+
+def _object_type(stsd: bytes):
+    """The object type in an 'mp4a' entry's esds (0x40: AAC), or None."""
+    i = stsd.find(b"esds")
+    if i < 0:
+        return None
+    p = i + 8  # (past the version and flags)
+
+    def descriptor(p, tag):
+        if stsd[p:p + 1] != bytes([tag]):
+            return None
+        p += 1
+        for _ in range(4):  # (its length: up to 4 bytes, 7 bits each)
+            if p >= len(stsd):
+                return None
+            p += 1
+            if not stsd[p - 1] & 0x80:
+                return p
+        return None
+    p = descriptor(p, 3)  # ES_Descriptor
+    if p is None or p + 3 > len(stsd):
+        return None
+    flags = stsd[p + 2]
+    p += 3
+    if flags & 0x80:
+        p += 2  # (the stream it depends on)
+    if flags & 0x40:
+        p += 1 + (stsd[p] if p < len(stsd) else 0)  # (a URL)
+    if flags & 0x20:
+        p += 2  # (an OCR stream)
+    p = descriptor(p, 4)  # DecoderConfigDescriptor
+    return stsd[p] if p is not None and p < len(stsd) else None
+
+
 class _Video:
     def __init__(self, src, geom, blocked: bytearray, start: int, kinds=None):
         from .reassemble_stream import ClusterKinds
@@ -79,11 +144,23 @@ class _Video:
         self.last = geom.last_cluster
         from .reassemble import _or
         self.kinds = kinds or ClusterKinds(src, geom)
-        self.free = _or(blocked, self.kinds.unusable())  # (the clusters in use don't change during one rebuild)
+        self._set_alien(("ts",))  # (MP3 frames too, once the index shows no MPEG audio: _no_mpeg_audio)
         self._plaus: dict = {}  # (a last cluster, judged by the part the file uses)
         self.file_len = 0  # set once the index says how long the file is
         self.ambiguous = False
         self.heif = False
+
+    def _set_alien(self, alien):
+        """Runs of another kind's units can't be this video's data
+        (ClusterKinds): inside a frame nothing is checked, so they would pass
+        there. A run that starts past a cluster's first byte may follow a
+        file's end, so where the length isn't known yet (`free0`), only a run
+        from the first byte counts."""
+        from .reassemble import _or
+        self.alien = alien
+        # (the clusters in use don't change during one rebuild)
+        self.free = _or(self.blocked, self.kinds.unusable(False, alien))
+        self.free0 = _or(self.blocked, self.kinds.unusable(False, alien, whole=False))
 
     def next_free(self, c, skip, index=None, used=None):
         """The next unclaimed cluster after c that could hold this video's
@@ -92,8 +169,9 @@ class _Video:
         if used is None and index is not None and self.file_len:
             used = self.file_len - index * self.cs
         if used is None or used >= self.cs:
+            m = self.free if used is not None else self.free0
             while True:  # (a whole cluster: the map already leaves out what can't be a video's)
-                n = self.free.find(0, c + 1, self.last + 1)
+                n = m.find(0, c + 1, self.last + 1)
                 if n < 0 or n not in skip:
                     return None if n < 0 else n
                 c = n
@@ -111,8 +189,12 @@ class _Video:
         restart marker), which is what most leftover data on a camera card is."""
         used = self.cs if used is None or used >= self.cs else max(0, used)
         if used == self.cs:
-            from .reassemble_stream import OTHER
-            return self.kinds(c) == OTHER
+            from .reassemble_stream import OTHER, RUNS
+            k = self.kinds(c)
+            return k == OTHER or (k in RUNS.values() and self.kinds.run_start(c, self.alien) is None)
+        at = self.kinds.run_start(c, self.alien)
+        if at is not None and at < used:
+            return False  # the part the file uses holds another kind's units
         key = (c, used)
         v = self._plaus.get(key)
         if v is None:
@@ -187,11 +269,14 @@ class _Video:
             samples = sorted((o, n, True) for t, ext in items.values() if t in (b"hvc1", b"hev1") for o, n in ext)
             moov_box, tail_start, self.file_len = meta_box, v_end, v_end
             self.heif = True
+            self._set_alien(("ts", "mp3"))  # (a picture has no sound)
         elif moov_box:
             if moov_box[1] > MAX_MOOV or not self.extend(path, (moov_box[0] + moov_box[1]) // cs, set()):
                 return None
             moov = self.vread(path, *moov_box)
             samples = _samples(moov, moov_box[0])
+            if _no_mpeg_audio(moov, moov_box[0]):
+                self._set_alien(("ts", "mp3"))
             tail_start = v_end
             self.file_len = v_end
         else:
@@ -199,6 +284,8 @@ class _Video:
             if not found:
                 return None
             moov_path, moov, samples = found
+            if _no_mpeg_audio(moov, v_end):
+                self._set_alien(("ts", "mp3"))
             pv = v_end // cs
             for k, c in enumerate(moov_path):
                 fixed[pv + k] = c
