@@ -1166,6 +1166,29 @@ class _Mkv(_Walker):
         self.scale = 1_000_000  # nanoseconds per tick of those times (the file's Info may say otherwise)
         self.last_check = self.pos  # where the last header that was checked starts
         self.audit = None  # when set: positions of every checked header
+        self.alien = self._alien(read)
+
+    MPEG_AUDIO = (b"A_MPEG/", b"A_MS/", b"A_QUICKTIME")  # (MP3 or MP2 sound may be stored in these)
+
+    def _alien(self, read):
+        """Runs of units this file's clusters can't hold (ClusterKinds): never
+        transport-stream packets; MP3 frames only when its tracks (read before
+        its first cluster) hold no MPEG audio, which is stored frame after
+        frame like an MP3's."""
+        pos = self.pos
+        for _ in range(16):
+            el = more._element(read, pos)
+            if not el or el[1] < 0 or el[0] == 0x1F43B675:
+                break
+            eid, size, hl = el
+            if eid == 0x1654AE6B:
+                body = read(pos + hl, min(size, 1 << 20))
+                tracks = more._mkv_tracks(body) if len(body) == size else None
+                if tracks and all(c and not c.startswith(self.MPEG_AUDIO) for c, _, _ in tracks.values()):
+                    return ("ts", "mp3")
+                break
+            pos += hl + size
+        return ("ts",)
 
     def tied(self, seams) -> bool:
         a = _Mkv(self.read, self.expected)
@@ -1318,14 +1341,18 @@ WALKERS = {"mp3": _Mp3, "ts": _Ts, "ogg": _Ogg, "flac": _Flac, "gzip": _Gzip, "z
 
 
 # ------------------------------------------------------------------ the search
-EMPTY, PICTURE, OTHER = 1, 2, 3
+EMPTY, PICTURE, OTHER, TS_RUN, MP3_RUN = 1, 2, 3, 4, 5
+RUNS = {"ts": TS_RUN, "mp3": MP3_RUN}  # (another kind's units, for `alien`)
 
 
 class ClusterKinds:
     """What each cluster holds, judged once per scan for every rebuild (the
     card doesn't change): EMPTY (all zeros), PICTURE (JPEG picture data:
     every 0xFF in it is followed by 0x00 or a restart marker, the most common
-    leftover on a card, and never a recording's or a video's) or OTHER.
+    leftover on a card, and never a recording's or a video's), TS_RUN or
+    MP3_RUN (transport-stream packets or MP3 frames, one after another to the
+    cluster's end: a dashcam's or a song's; `at` says where the run starts) or
+    OTHER.
 
     `unusable(any_cluster)` maps the clusters a file can't continue in, so a
     rebuilder finds the next candidate with one `find` over that map joined
@@ -1338,12 +1365,20 @@ class ClusterKinds:
     def __init__(self, src, geom):
         self.src, self.g = src, geom
         self.k = bytearray(geom.last_cluster + 1)
+        self.at: dict = {}  # cluster -> where its run (TS_RUN, MP3_RUN) starts
         self._unusable: dict = {}
 
-    def unusable(self, any_cluster: bool = False) -> bytearray:
+    def unusable(self, any_cluster: bool = False, alien=(), whole: bool = True) -> bytearray:
         """1 for every cluster that can't hold a recording's or video's data
-        (an empty one; JPEG picture data too, unless `any_cluster`)."""
-        m = self._unusable.get(any_cluster)
+        (an empty one; JPEG picture data too, unless `any_cluster`), nor this
+        file's: a run of a kind in `alien` (the kinds a file can't hold: a
+        video's frame data isn't checked, and a run of another file's packets
+        passes there). A run that starts past the cluster's first byte may
+        follow the end of a file whose last cluster this is, so unless
+        `whole` (the cluster isn't the file's last), only a run from the first
+        byte counts."""
+        key = (any_cluster, tuple(alien), whole or not alien)
+        m = self._unusable.get(key)
         if m is None:
             g, cs, k = self.g, self.g.cluster_size, self.k
             per = max(1, self.CHUNK // cs)
@@ -1354,35 +1389,90 @@ class ClusterKinds:
                 data = self.src.read(g.offset(c0), n * cs)
                 for i in range(n):
                     if not k[c0 + i]:
-                        k[c0 + i] = self.judge(data[i * cs:(i + 1) * cs])
+                        self._set(c0 + i, data[i * cs:(i + 1) * cs])
             bad = (EMPTY,) if any_cluster else (EMPTY, PICTURE)
             m = bytearray(1 if v in bad or not v else 0 for v in k)
-            self._unusable[any_cluster] = m
+            runs = {RUNS[a] for a in alien}
+            if runs:
+                at = self.at
+                for c, v in enumerate(k):
+                    if v in runs and (whole or not at[c]):
+                        m[c] = 1
+            self._unusable[key] = m
         return m
+
+    def _set(self, c: int, data: bytes) -> int:
+        v, at = self.judge_at(data)
+        self.k[c] = v
+        if at is not None:
+            self.at[c] = at
+        return v
 
     def __call__(self, c: int) -> int:
         v = self.k[c]
         if not v:
-            v = self.judge(self.src.read(self.g.offset(c), self.g.cluster_size))
-            self.k[c] = v
+            v = self._set(c, self.src.read(self.g.offset(c), self.g.cluster_size))
         return v
+
+    def run_start(self, c: int, alien=()):
+        """Where a run of a kind in `alien` starts in cluster c, or None."""
+        return self.at[c] if self(c) in {RUNS[a] for a in alien} else None
 
     _LOOSE_FF = re.compile(rb"\xff(?=[^\x00\xd0-\xd7])")  # a 0xFF that JPEG picture data can't hold
 
     @classmethod
     def judge(cls, data: bytes) -> int:
-        """JPEG picture data: at least 6 0xFF bytes, each followed by 0x00 or a
-        restart marker, but for at most one (it may end the cluster)."""
+        return cls.judge_at(data)[0]
+
+    @classmethod
+    def judge_at(cls, data: bytes):
+        """(kind, where a run starts or None). JPEG picture data: at least 6
+        0xFF bytes, each followed by 0x00 or a restart marker, but for at most
+        one (it may end the cluster)."""
         if data.count(0) == len(data):
-            return EMPTY
-        if data.count(b"\xff") < 6:
-            return OTHER
-        loose = 1 if data[-1:] == b"\xff" else 0
-        for _ in cls._LOOSE_FF.finditer(data):
-            loose += 1
-            if loose > 1:
-                return OTHER
-        return PICTURE
+            return EMPTY, None
+        if data.count(b"\xff") >= 6:
+            loose = 1 if data[-1:] == b"\xff" else 0
+            for _ in cls._LOOSE_FF.finditer(data):
+                loose += 1
+                if loose > 1:
+                    break
+            else:
+                return PICTURE, None
+        return cls._run(data)
+
+    @staticmethod
+    def _run(data: bytes):
+        """A run of transport-stream packets (at least 8, 188 bytes apart, or
+        192 with a time stamp first) or MP3 frames (at least 3 with the same
+        layout, each where the one before ends: a 4 KB cluster holds under 3
+        of the longest) that goes on to the cluster's end, starting where a
+        unit that began in the cluster before could have ended. Random data
+        does this about never (8 sync bytes: 1 in 2^64; 3 frame headers, each
+        where the last one's length says: about 1 in 10^10)."""
+        n = len(data)
+        for stride, lead in ((188, 0), (192, 4)):
+            p = data.find(b"\x47", lead, stride + lead)
+            while p >= 0:
+                k = (n - p) // stride
+                if k >= 8 and data[p::stride][:k].count(0x47) == k:
+                    return TS_RUN, p - lead
+                p = data.find(b"\x47", p + 1, stride + lead)
+        i = data.find(b"\xff", 0, 1441)  # (the longest MPEG audio frame: 1441 bytes)
+        while i >= 0:
+            f = more.mp3_frame(data[i:i + 4])
+            if f:
+                pos, cnt = i + f[0], 1
+                while pos + 4 <= n:
+                    g = more.mp3_frame(data[pos:pos + 4])
+                    if not g or g[1] != f[1]:
+                        break
+                    cnt += 1
+                    pos += g[0]
+                if cnt >= 3 and pos + 4 > n:
+                    return MP3_RUN, i
+            i = data.find(b"\xff", i + 1, 1441)
+        return OTHER, None
 
 
 class _Rebuild:
@@ -1402,15 +1492,46 @@ class _Rebuild:
         self.ambiguous = False
         self.any_cluster = getattr(self.w, "any_cluster", False)
         from .reassemble import _or
+        # Runs of another kind's units can't be this file's (`alien`: a video's
+        # frame data isn't checked, so they would pass there). Its last cluster
+        # is judged by the part it uses (what follows the end is older data),
+        # so a run that starts past a cluster's first byte only counts where the
+        # file's length is known and the cluster isn't its last (`next_free`).
+        self.alien = tuple(getattr(self.w, "alien", ()))
+        self.total = expected or getattr(self.w, "seg_end", None)
         # (the clusters in use don't change during one rebuild)
-        self.free = _or(blocked, self.kinds.unusable(self.any_cluster))
+        self.free = _or(blocked, self.kinds.unusable(self.any_cluster, self.alien, whole=bool(self.total)))
         self.free_soft = _or(self.free, soft) if soft is not None else self.free
+        if self.alien and self.total:
+            self.tail = _or(blocked, self.kinds.unusable(self.any_cluster))
+            self.tail_soft = _or(self.tail, soft) if soft is not None else self.tail
 
     def limit(self):
         n = len(self.path) * self.cs
         return min(n, self.expected) if self.expected else n
 
-    def next_free(self, c, taken, skip_soft=False):
+    def _tail_used(self, slot):
+        """The bytes of the file in cluster `slot`, when that is its last one."""
+        if slot is None or not self.alien or not self.total:
+            return None
+        used = self.total - slot * self.cs
+        return used if 0 < used < self.cs else None
+
+    def next_free(self, c, taken, skip_soft=False, slot=None):
+        """The next cluster after c that the file could go on in, at cluster
+        `slot` of the file when given (its last: judged by the part it uses)."""
+        used = self._tail_used(slot)
+        if used is not None:
+            m = self.tail_soft if skip_soft else self.tail
+            while True:
+                n = m.find(0, c + 1, self.lastc + 1)
+                if n < 0:
+                    return None
+                if n not in taken:
+                    at = self.kinds.run_start(n, self.alien)
+                    if at is None or at >= used:
+                        return n
+                c = n
         m = self.free_soft if skip_soft else self.free
         while True:
             n = m.find(0, c + 1, self.lastc + 1)
@@ -1440,7 +1561,7 @@ class _Rebuild:
             if st == "need":
                 self.snaps[len(self.path)] = w.snapshot()
                 self.snaps.pop(len(self.path) - KEEP_STATES, None)
-                c = self.next_free(self.path[-1], set(self.path))
+                c = self.next_free(self.path[-1], set(self.path), slot=len(self.path))
                 if c is None:
                     return self._prefix(w.unit) + (False,)
                 self.path.append(c)
@@ -1517,10 +1638,10 @@ class _Rebuild:
                     if best and self.trials >= best[2]:
                         break
                     prefix = self.path[:j]
-                    c = self.next_free(state[j], taken[j], skip_soft)
+                    c = self.next_free(state[j], taken[j], skip_soft, j)
                     while c is not None and (c == self.path[j] or (not skip_soft and self.soft is not None
                                                                      and not self.soft[c])):
-                        c = self.next_free(c, taken[j], skip_soft)  # what failed, or tried in round one
+                        c = self.next_free(c, taken[j], skip_soft, j)  # what failed, or tried in round one
                     if c is None:
                         live.remove(j)
                         continue
@@ -1566,7 +1687,7 @@ class _Rebuild:
                     return True
                 if self.expected and len(self.path) * self.cs >= self.expected:
                     return False
-                c = self.next_free(self.path[-1], taken)
+                c = self.next_free(self.path[-1], taken, slot=len(self.path))
                 if c is None:
                     return False
                 self.path.append(c)
@@ -1622,7 +1743,8 @@ def _first_choice(rb, clusters) -> bool:
     after the piece before that isn't in use, another file's or empty? Then no
     search chose it among others that also fit."""
     for i in range(1, len(clusters)):
-        if clusters[i] != clusters[i - 1] + 1 and clusters[i] != rb.next_free(clusters[i - 1], set(clusters[:i])):
+        if clusters[i] != clusters[i - 1] + 1 and clusters[i] != rb.next_free(clusters[i - 1], set(clusters[:i]),
+                                                                              slot=i):
             return False
     return True
 
