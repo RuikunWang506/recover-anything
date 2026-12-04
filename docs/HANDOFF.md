@@ -237,6 +237,14 @@ What to check:
 
 Turn anything that goes wrong into an issue, and add a simulated scenario that reproduces it.
 
+### Real photos in the simulated cards (1 December 2026)
+
+The simulated cards now cut their photos from 12 real CC0 photos (`simcard/photos/`, credits in `CREDITS.md`) instead of drawing cartoon landscapes. Results with them: the self-test table is unchanged apart from 21 (was 20) split photos on the fragmented cards; the stress test gives 432/432 files, 97/97 split photos and 32/32 videos, with 0 wrong.
+
+- The stress scorer now knows every photo ever shot on a card (`Scenario.earlier`). A photo deleted in an earlier round can survive whole, and recovering it is right: on seed 6 it once counted as "wrong" (`tests/test_selftest_score.py`).
+- With an earlier photo mapping (`seed % 12`), stress card seed 12 left one split photo (IMG_0062.JPG, 2 pieces at clusters 81-104 and 522-526) under Partly recovered: the rebuild found the first piece but didn't confirm the second. The current mapping doesn't produce that card, but the case is worth reproducing: real photos are a harder test than the cartoons were.
+- `tools/make_demo_gif.py` and `tools/make_readme_images.py` remake `docs/demo.gif`, `docs/before-after.jpg` and `docs/report.jpg` from real runs.
+
 ### 2. Launch prep (needs your accounts)
 
 - [ ] Delete this file, or move it out of the repo, if you'd rather it not be public. (The repo is public now, and so is this file.)
@@ -252,7 +260,7 @@ Turn anything that goes wrong into an issue, and add a simulated scenario that r
   - [x] Switch the README quick start, and the skill's install line, to `pipx install recover-anything` (done just before the first tag, so the PyPI page shows it).
   - [x] Release page on GitHub for `v0.1.0`, with notes (13 November 2026).
   - For the next release: raise `version` in `pyproject.toml`, merge that, then tag the merged commit `vX.Y.Z` and push the tag. PyPI never takes the same version twice. Then add a release page with `gh release create vX.Y.Z --verify-tag`.
-- [ ] Add a short demo GIF of a recovery at the top of the README (for example with vhs or asciinema). This is the biggest lever for stars.
+- [x] Add a short demo GIF of a recovery at the top of the README: `docs/demo.gif`, a real run on a simulated card, made with `tools/make_demo_gif.py` (1 December 2026). Swap in a recording of a real card after step 1.
 - [x] Issue templates: "Real card report", which asks for `triage` output (it holds no file names or contents), and "Bug" (`.github/ISSUE_TEMPLATE/`).
 - [ ] Launch posts: Show HN, r/photography, r/datarecovery and r/ClaudeAI, plus awesome lists for Claude Code skills and forensics. Drafts exist outside the repo; none is posted. Post after the real-card test (step 1).
 

@@ -7,7 +7,11 @@
 ![dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
-![A fragmented photo carved as one piece (gray from the first break) next to the same photo rebuilt by Recover Anything](docs/before-after.jpg)
+> **Just lost your photos? Stop using the card now.** Don't take new photos, don't format it, and don't click "Repair". Every new file can overwrite the ones you want back.
+
+![Recover Anything on a formatted SD card: triage says the odds are good, recover brings back 24 of 24 photos with their original names, 9 of them rebuilt from scattered pieces](docs/demo.gif)
+
+<sub>A real run on a simulated card that was heavily fragmented, then formatted. Made with [`tools/make_demo_gif.py`](tools/make_demo_gif.py).</sub>
 
 Deleted photos from your camera? Formatted the wrong SD card? Seeing "this card needs to be formatted"? Recover Anything reads the card **without ever writing to it**. It finds every photo, video and document it can, and **rebuilds photos that were stored in scattered pieces**. Original file names come back **even after a format**. It checks every file and gives you a sorted folder plus a plain-language report.
 
@@ -27,7 +31,7 @@ Linux cards look like `/dev/sdb` or `/dev/mmcblk0`; Windows uses `\\.\PhysicalDr
 
 You get a folder sorted by month, plus a report you can open in any browser:
 
-<img src="docs/report.jpg" alt="Recovery report: 60 photos recovered, 60 kept their original names, 20 rebuilt from scattered pieces" width="100%">
+<img src="docs/report.jpg" alt="Recovery report: 59 photos recovered and 1 more saved to open and check; 59 kept their original names, 20 rebuilt from scattered pieces" width="100%">
 
 ### Or let your agent do it
 
@@ -44,25 +48,27 @@ Then ask: *"I formatted my camera's SD card by accident. Can you get my photos b
 
 ## Results
 
-Every number here is reproducible: `recover-anything selftest` for the table, `recover-anything selftest --stress 9` for the stress test. It builds simulated SD cards (FAT32 and exFAT, camera-style photos with EXIF and thumbnails) and wrecks them the way people do. Then it runs the real recovery and compares every recovered file byte for byte with the original.
+Every number here is reproducible: `recover-anything selftest` for the table, `recover-anything selftest --stress 9` for the stress test. It builds simulated SD cards (FAT32 and exFAT) full of camera photos cut from [12 real public-domain photos](src/recover_anything/simcard/photos/CREDITS.md), each with camera EXIF data and a stored thumbnail, and wrecks them the way people do. Then it runs the real recovery and compares every recovered file byte for byte with the original.
 
 | Simulated card | Filesystem | Recovered byte for byte | Kept original names | Notes |
 |---|---|---|---|---|
 | Accidentally deleted (63 photos + 1 video) | FAT32 | **64 / 64 (100%)** | 64 | |
 | Formatted | FAT32 | **64 / 64 (100%)** | 64 | names restored from folders that survived the format |
 | Formatted, then 20 new photos taken | FAT32 | **43 / 43 (100%)** of what survived | n/a | 20 old photos were physically overwritten by the new ones: gone for any tool |
-| Heavily fragmented, then formatted | FAT32 | **60 / 60 (100%)** | 60 | all 20 photos that were split into pieces rebuilt |
+| Heavily fragmented, then formatted | FAT32 | **60 / 60 (100%)** | 60 | all 21 photos that were split into pieces rebuilt |
 | Accidentally deleted | exFAT | **64 / 64 (100%)** | 64 | |
 | Formatted | exFAT | **64 / 64 (100%)** | 64 | |
-| Heavily fragmented, then formatted | exFAT | **60 / 60 (100%)** | 60 | all 20 fragmented photos rebuilt |
+| Heavily fragmented, then formatted | exFAT | **60 / 60 (100%)** | 60 | all 21 fragmented photos rebuilt |
 
-Each card is a 4 GB SD card image with 32 KB clusters; each run takes 20 to 30 seconds on a 2-core cloud VM.
+Each card is a 4 GB SD card image with 32 KB clusters; each run takes 15 to 30 seconds on a 2-core cloud VM.
 
-**Stress test.** We ran randomized cards with three rounds of shooting and deleting, mixed JPEG encoders (standard, optimized, restart markers, high quality) and 8 to 32 KB clusters. Each card was then formatted in-camera, which recreates the folders and erases the names. Across 9 randomized cards, it rebuilt **104 of 104 fragmented photos** and **32 of 32 videos** (12 of them fragmented), and recovered **432 of 432 files byte for byte**. No file was ever marked recovered unless it matched the original exactly. The cards come from fixed seeds, so every run builds exactly the same cards.
+**Stress test.** We ran randomized cards with three rounds of shooting and deleting, mixed JPEG encoders (standard, optimized, restart markers, high quality) and 8 to 32 KB clusters. Each card was then formatted in-camera, which recreates the folders and erases the names. Across 9 randomized cards, it rebuilt **97 of 97 fragmented photos** and **32 of 32 videos** (11 of them fragmented), and recovered **432 of 432 files byte for byte**. It also brought back one photo deleted in an earlier round that happened to survive whole. No file was ever marked recovered unless it matched a photo shot on the card exactly. The cards come from fixed seeds, so every run builds exactly the same cards.
 
 > These are simulated cards built to behave like real ones. Reports from real hardware are very welcome: open an issue with what happened and what came back.
 
 ## What makes it different
+
+![A fragmented photo carved as one piece (gray from the first break) next to the same photo rebuilt by Recover Anything](docs/before-after.jpg)
 
 - **It never writes to your card.** It opens the device read-only and copies it to an image first when there's room, and it never runs "repair" tools. Before saving anything, it works out every physical disk a write into the output folder could land on, by device identity rather than by path. It follows bind mounts, LVM and encrypted volumes, overlay and FUSE folders, disk images stored on the card (loop devices, `.dmg`, `.vhd`), Windows links, junctions and `\\?\` paths, and network shares served by the computer itself. It refuses if any of them is the card, or if it can't tell. Each card copy is fingerprinted by its partition table, boot area and file listing, so one card's copy is never reused for another.
 - **Fragmented photos and videos come back whole.** When a camera fills the hole left by a deleted photo, the next photo (or video) is split across several places. After a format, ordinary carvers glue the pieces together in disk order, and you get the gray half-picture above. Recover Anything decodes each photo as it walks the card. It notices the moment the bytes stop belonging to that photo, then finds the piece that continues the picture. Videos are rebuilt using their own index, which lists where every frame must start. A photo only counts as recovered when its last block decodes, the image ends exactly where it should, and the picture matches the small preview the camera stored inside it; a video only counts when every frame is where its index says, and, if it was rebuilt from pieces, a frame start is checked right next to every place it jumps.

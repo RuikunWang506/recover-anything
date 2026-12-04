@@ -38,7 +38,7 @@ recover-anything = "recover_anything.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-recover_anything = ["skill/*.md"]
+recover_anything = ["skill/*.md", "simcard/photos/*.jpg", "simcard/photos/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

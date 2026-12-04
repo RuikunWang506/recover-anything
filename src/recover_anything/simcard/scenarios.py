@@ -18,10 +18,13 @@ class Scenario:
     truth: dict                     # sha256 -> original name, for files that *should* be recoverable
     overwritten: int = 0            # files whose data was physically destroyed
     groups: dict = field(default_factory=dict)  # label -> set of sha256 (e.g. fragmented files)
+    # Files shot onto the card but deleted before the disaster: not promised back, but
+    # one whose clusters were never reused survives whole, and recovering it is right.
+    earlier: set = field(default_factory=set)   # sha256
     fs: str = "FAT32"
 
 
-PHOTO_STYLE = "landscape"  # photo-like test images (sky, mountains, water, trees + sensor noise)
+PHOTO_STYLE = "real"  # crops of 12 real CC0 photos (simcard/photos/CREDITS.md) + sensor noise
 
 
 def _sha(b: bytes) -> str:
@@ -140,6 +143,7 @@ def stress(workdir: str, seed: int, cluster_size: int = 32768, mixed: bool = Tru
     rng = _random.Random(seed)
     img = os.path.join(workdir, "stress-%d-%d.img" % (seed, cluster_size))
     present: dict = {}
+    shot: set = set()
     counter = [0]
 
     def shoot(card, k):
@@ -156,6 +160,7 @@ def stress(workdir: str, seed: int, cluster_size: int = 32768, mixed: bool = Tru
                 name = "IMG_%04d.JPG" % n
             cl = card.write_file("DCIM/100CANON/" + name, data, _when(n))
             present[name] = (data, set(cl))
+            shot.add(_sha(data))
 
     def delete(card, k):
         for name in rng.sample(sorted(present), k):
@@ -173,7 +178,8 @@ def stress(workdir: str, seed: int, cluster_size: int = 32768, mixed: bool = Tru
     truth = {_sha(d): nm for nm, (d, cl) in present.items() if not (cl & used)}
     frag = {_sha(d) for nm, (d, cl) in present.items()
             if len(cl) > 1 and max(cl) - min(cl) + 1 != len(cl) and _sha(d) in truth}
-    sc = Scenario("stress", "Randomized, 3 rounds of shoot/delete, camera-formatted", img, truth)
+    sc = Scenario("stress", "Randomized, 3 rounds of shoot/delete, camera-formatted", img, truth,
+                  earlier=shot - set(truth))
     sc.groups["fragmented photos"] = {h for h in frag if truth[h].endswith(".JPG")}
     sc.groups["videos"] = {h for h in truth if truth[h].endswith(".MP4")}
     sc.groups["fragmented videos"] = {h for h in frag if truth[h].endswith(".MP4")}
@@ -224,6 +230,7 @@ def mixed_device(workdir: str, seed: int, cluster_size: int = 4096, size: int = 
     rng = _random.Random("mixed-%d" % seed)
     img = os.path.join(workdir, "mixed-%d-%s.img" % (seed, fs.lower()))
     present: dict = {}
+    shot: set = set()
     counter = [0]
     ever: set = set()
 
