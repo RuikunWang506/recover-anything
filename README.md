@@ -1,5 +1,7 @@
 # Recover Anything
 
+[简体中文](README.zh-CN.md)
+
 **Your deleted photos are probably still there. Get them back safely, with one command or by asking your AI agent.**
 
 [![tests](https://github.com/RuikunWang506/recover-anything/actions/workflows/ci.yml/badge.svg)](https://github.com/RuikunWang506/recover-anything/actions/workflows/ci.yml)
