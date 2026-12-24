@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import io
+import os
 import random
 import struct
 
@@ -89,6 +90,10 @@ def make_photo(
 
     rng = random.Random(seed)
     taken = taken or _dt.datetime(2026, 7, 4, 10, 0, 0) + _dt.timedelta(minutes=seed * 7)
+    if style == "real":
+        # Real photos already carry their own grain, so add only light sensor noise.
+        im = _real(seed, rng, width, height)
+        return _finish(im, rng, taken, quality, make, model, restart_blocks, optimize, thumbnail, noise * 0.35)
     if style == "landscape":
         im = _landscape(rng, width, height)
         return _finish(im, rng, taken, quality, make, model, restart_blocks, optimize, thumbnail, noise)
@@ -132,6 +137,40 @@ def _finish(im, rng, taken, quality, make, model, restart_blocks, optimize, thum
         kw["restart_marker_blocks"] = restart_blocks
     im.save(out, "JPEG", **kw)
     return _strip_app0(out.getvalue())
+
+
+PHOTOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "photos")
+_SOURCES: dict = {}
+
+
+def real_photo_names() -> list[str]:
+    """The source photos (CC0, see photos/CREDITS.md), in a fixed order."""
+    return sorted(f for f in os.listdir(PHOTOS_DIR) if f.lower().endswith(".jpg"))
+
+
+def _real(seed, rng, w, h):
+    """A crop of one of the real source photos at w x h. The seed picks the photo:
+    any run of consecutive seeds, and any run of every other seed (what survives a
+    card where every other photo was deleted), cycles through all of them, and
+    neighbouring seeds never share one. The crop's size and place come from the
+    seeded rng, so every seed gives its own picture."""
+    from PIL import Image
+    names = real_photo_names()
+    n = len(names)
+    idx = seed % n if (seed // n) % 2 == 0 else (seed % n + 5) % n
+    name = names[idx]
+    if name not in _SOURCES:
+        with Image.open(os.path.join(PHOTOS_DIR, name)) as src:
+            _SOURCES[name] = src.convert("RGB")
+    src = _SOURCES[name]
+    sw, sh = src.size
+    cw = min(sw, int(sh * w / h))           # widest crop with the target's shape
+    scale = rng.uniform(0.6, 1.0)
+    cw = max(1, int(cw * scale))
+    ch = max(1, min(sh, int(cw * h / w)))
+    x0 = rng.randrange(sw - cw + 1)
+    y0 = rng.randrange(sh - ch + 1)
+    return src.crop((x0, y0, x0 + cw, y0 + ch)).resize((w, h), Image.LANCZOS)
 
 
 def _lerp(a, b, t):

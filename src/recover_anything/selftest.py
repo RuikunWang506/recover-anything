@@ -26,6 +26,14 @@ def _hash_tree(root: str) -> dict:
     return out
 
 
+def unexpected(got: dict, sc) -> list:
+    """Saved files marked recovered (not under Partly recovered or Other files) that match
+    no file ever written to the card: the stress test's "marked recovered but wrong".
+    A photo deleted in an earlier round that survived whole (sc.earlier) is right, not wrong."""
+    return [p for h, p in got.items() if h not in sc.truth and h not in sc.earlier
+            and "Partly recovered" not in p and "Other files" not in p]
+
+
 def stress(cards: int, keep: str | None = None, as_json: bool = False, seed0: int = 6) -> int:
     """Randomized multi-round cards (the README's stress numbers)."""
     try:
@@ -38,7 +46,8 @@ def stress(cards: int, keep: str | None = None, as_json: bool = False, seed0: in
     from .simcard import scenarios as S
     work = keep or tempfile.mkdtemp(prefix="recover-anything-stress-")
     os.makedirs(work, exist_ok=True)
-    tot = {"files": [0, 0], "fragmented photos": [0, 0], "videos": [0, 0], "fragmented videos": [0, 0]}
+    tot = {"files": [0, 0], "fragmented photos": [0, 0], "videos": [0, 0], "fragmented videos": [0, 0],
+           "deleted earlier, also back": [0, 0]}
     wrong_total = 0
     rows = []
     try:
@@ -54,9 +63,11 @@ def stress(cards: int, keep: str | None = None, as_json: bool = False, seed0: in
             res._src.close()
             got = _hash_tree(out)
             hits = {h for h in sc.truth if h in got}
-            wrong = [p for h, p in got.items() if h not in sc.truth and "Partly recovered" not in p
-                     and "Other files" not in p]
+            wrong = unexpected(got, sc)
+            earlier = {h for h in sc.earlier if h in got}
             wrong_total += len(wrong)
+            tot["deleted earlier, also back"][0] += len(earlier)
+            tot["deleted earlier, also back"][1] += len(sc.earlier)
             tot["files"][0] += len(hits)
             tot["files"][1] += len(sc.truth)
             for g, hs in sc.groups.items():
